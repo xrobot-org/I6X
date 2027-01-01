@@ -9,11 +9,13 @@ depends: []
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 
 #include "libxr_assert.hpp"
+#include "make_sync.hpp"
 #include "message.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
@@ -191,8 +193,10 @@ class I6X
         offline_timeout_ms_(param.offline_timeout_ms),
         calibration_(param.calibration),
         protocol_(param.protocol),
-        sem_(0),
-        op_(sem_, 64)
+        sync_read_(LibXR::MakeSync(
+            uart_.Read,
+            std::chrono::milliseconds{
+                std::clamp<uint32_t>(param.offline_timeout_ms, 1U, 20U)}))
   {
     ASSERT(param.topic_name != nullptr && param.topic_name[0] != '\0');
     ASSERT(param.offline_timeout_ms > 0 && param.task_stack_depth_uart > 0);
@@ -415,139 +419,44 @@ class I6X
     return LibXR::ErrorCode::OK;
   }
 
-  static void PublishFrame(I6X* i6x, uint8_t* frame, std::size_t frame_size,
-                           std::size_t& used,
-                           decltype(LibXR::Timebase::GetMilliseconds())& last_frame_time,
-                           bool& timeout_published)
-  {
-    Data data{};
-    DecodedFrame decoded{};
-    if (ParseFrameInternal(frame, data, i6x->protocol_, frame_size, i6x->calibration_,
-                           decoded) == LibXR::ErrorCode::OK)
-    {
-      last_frame_time = LibXR::Timebase::GetMilliseconds();
-      timeout_published = false;
-      i6x->last_data_ = decoded;
-      i6x->topic_.Publish(data);
-      used = 0;
-    }
-  }
-
   static void ThreadI6X(I6X* i6x)
   {
-    constexpr std::size_t RX_BUFFER_SIZE = 64;
-    uint8_t rx_buffer[RX_BUFFER_SIZE]{};
     uint8_t frame[IBUS_FRAME_SIZE]{};
     const std::size_t frame_size = FrameSize(i6x->protocol_);
-    std::size_t used = 0;
+    auto next_read = LibXR::RawData{frame, frame_size};
     auto last_frame_time = LibXR::Timebase::GetMilliseconds();
     bool timeout_published = false;
 
     while (true)
     {
-      const auto result = i6x->uart_.Read({rx_buffer, RX_BUFFER_SIZE}, i6x->op_);
-      if (result == LibXR::ErrorCode::OK)
+      if (i6x->sync_read_(next_read) == LibXR::ErrorCode::OK)
       {
-        for (std::size_t index = 0; index < RX_BUFFER_SIZE; ++index)
+        Data data{};
+        DecodedFrame decoded{};
+        if (ParseFrameInternal(frame, data, i6x->protocol_, frame_size,
+                               i6x->calibration_, decoded) == LibXR::ErrorCode::OK)
         {
-          const uint8_t byte = rx_buffer[index];
-          if (i6x->protocol_ == Protocol::SBUS)
-          {
-            if (used == 0)
-            {
-              if (byte == SBUS_HEADER)
-              {
-                frame[used++] = byte;
-              }
-            }
-            else
-            {
-              frame[used++] = byte;
-              if (used == frame_size)
-              {
-                const std::size_t previous_used = used;
-                PublishFrame(i6x, frame, frame_size, used, last_frame_time,
-                             timeout_published);
-                if (used == previous_used)
-                {
-                  std::size_t next = 1;
-                  while (next < frame_size && frame[next] != SBUS_HEADER)
-                  {
-                    ++next;
-                  }
-                  used = frame_size - next;
-                  if (used != 0)
-                  {
-                    std::memmove(frame, frame + next, used);
-                  }
-                }
-              }
-            }
-          }
-          else
-          {
-            if (used == 0)
-            {
-              if (byte == IBUS_LENGTH)
-              {
-                frame[used++] = byte;
-              }
-            }
-            else if (used == 1)
-            {
-              if (byte == IBUS_COMMAND)
-              {
-                frame[used++] = byte;
-              }
-              else
-              {
-                used = byte == IBUS_LENGTH ? 1 : 0;
-                if (used != 0)
-                {
-                  frame[0] = byte;
-                }
-              }
-            }
-            else
-            {
-              frame[used++] = byte;
-              if (used == frame_size)
-              {
-                const std::size_t previous_used = used;
-                PublishFrame(i6x, frame, frame_size, used, last_frame_time,
-                             timeout_published);
-                if (used == previous_used)
-                {
-                  std::size_t next = 1;
-                  while (next + 1 < frame_size &&
-                         !(frame[next] == IBUS_LENGTH && frame[next + 1] == IBUS_COMMAND))
-                  {
-                    ++next;
-                  }
-                  if (next + 1 < frame_size)
-                  {
-                    used = frame_size - next;
-                    std::memmove(frame, frame + next, used);
-                  }
-                  else if (next < frame_size && frame[next] == IBUS_LENGTH)
-                  {
-                    frame[0] = IBUS_LENGTH;
-                    used = 1;
-                  }
-                  else
-                  {
-                    used = 0;
-                  }
-                }
-              }
-            }
-          }
+          last_frame_time = LibXR::Timebase::GetMilliseconds();
+          timeout_published = false;
+          i6x->last_data_ = decoded;
+          i6x->topic_.Publish(data);
+          next_read = LibXR::RawData{frame, frame_size};
+        }
+        else
+        {
+          std::memmove(frame, frame + 1, frame_size - 1);
+          next_read = LibXR::RawData{&frame[frame_size - 1], 1};
         }
       }
       else
       {
-        used = 0;
-        LibXR::Thread::Sleep(1);
+        while (i6x->sync_read_.WithTimeout(std::chrono::milliseconds{0},
+                                           LibXR::RawData{frame, 1}) ==
+               LibXR::ErrorCode::OK)
+        {
+        }
+        std::memset(frame, 0, frame_size);
+        next_read = LibXR::RawData{frame, frame_size};
       }
 
       const auto now = LibXR::Timebase::GetMilliseconds();
@@ -557,7 +466,6 @@ class I6X
         Data offline{};
         i6x->topic_.Publish(offline);
         timeout_published = true;
-        used = 0;
       }
     }
   }
@@ -567,8 +475,7 @@ class I6X
   Calibration calibration_;
   Protocol protocol_;
   LibXR::Topic topic_;
-  LibXR::Semaphore sem_;
-  LibXR::ReadOperation op_;
+  LibXR::SyncTimed<&LibXR::UART::Read> sync_read_;
   LibXR::Thread thread_uart_;
 
   DecodedFrame last_data_{};  ///< 上一帧解析数据 / Previous decoded frame
